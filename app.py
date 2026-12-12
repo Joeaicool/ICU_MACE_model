@@ -15,11 +15,84 @@ FIELDS = {
     "ALP": ("Alkaline phosphatase (U/L)", 1.0, 48.0, 345.65),
     "Uric Acid": ("Uric acid (µmol/L)", 1.0, 153.0, 752.0),
 }
-RATIO_HELP = (
-    "Divide the measured high-sensitivity cardiac troponin by the assay’s "
-    "99th-percentile upper reference limit (URL), using the same unit for both. "
-    "For example, 28 ng/L divided by 14 ng/L gives an input of 2."
-)
+# The calculator accepts a ratio, so both operands must use the selected unit.
+# The Abbott preset of 26 ng/L reproduces the rounded 0.026 ng/mL denominator.
+ASSAY_URL_NG_L = {
+    "Roche · hs-cTnT": META["troponin"]["T_URL"],
+    "Abbott · hs-cTnI": 1000 * META["troponin"]["I_URL"],
+}
+DIRECT_RATIO = "Enter an existing URL ratio"
+NG_L = "ng/L (pg/mL)"
+NG_ML = "ng/mL (µg/L)"
+TROPONIN = "hs-cTn_URL_ratio"
+
+
+def clear_assessment():
+    st.session_state.pop("last_measurements", None)
+    st.session_state.pop("troponin_summary", None)
+
+
+def patient_inputs():
+    assay = st.radio("Troponin input", [*ASSAY_URL_NG_L, DIRECT_RATIO],
+                     horizontal=True, on_change=clear_assessment)
+    unit = None
+    if assay != DIRECT_RATIO:
+        unit = st.selectbox("Troponin unit", [NG_L, NG_ML],
+                            index=0 if assay.startswith("Roche") else 1,
+                            key=f"unit_{assay}", on_change=clear_assessment)
+        st.caption(f"Calculator preset: {ASSAY_URL_NG_L[assay]:g} ng/L. "
+                   "Use the unit on the laboratory report for both the concentration and the "
+                   "99th-percentile upper reference limit (URL). Check the preset against the "
+                   "report for the specific assay and patient, and edit it if needed.")
+    else:
+        st.caption("Enter the measured troponin divided by its assay-specific 99th-percentile URL.")
+
+    with st.form("measurements"):
+        values = {}
+        if unit is not None:
+            full_unit = "ng/L" if unit == NG_L else "ng/mL"
+            default_url = ASSAY_URL_NG_L[assay] / (1 if unit == NG_L else 1000)
+            st.write(f"**{assay}** · Both values in **{full_unit}**")
+            cols = st.columns(2)
+            step = 0.1 if unit == NG_L else 0.0001
+            concentration = cols[0].number_input(
+                "Troponin concentration", value=None, min_value=0.0, step=step,
+                format="%.6f", key=f"concentration_{assay}_{unit}", help=f"Measured value in {full_unit}.")
+            url = cols[1].number_input(
+                "99th-percentile URL", value=default_url, min_value=0.0, step=step,
+                format="%.6f", key=f"url_{assay}_{unit}", help=f"Reference limit in {full_unit}.")
+
+        cols = st.columns(2)
+        fields = [name for name in FEATURES if name != TROPONIN or unit is None]
+        for i, name in enumerate(fields):
+            label, step, low, high = FIELDS[name]
+            values[name] = cols[i % 2].number_input(
+                label, value=None, min_value=0.0, step=step, format="%.6f", key=f"input_{name}",
+                help=f"Observed training range (5th–95th percentile) {low:.3g}–{high:.3g}.")
+        submitted = st.form_submit_button("Calculate MACE probability", type="primary")
+    if not submitted:
+        return
+
+    clear_assessment()
+    if unit is not None:
+        if url is None or not np.isfinite(url) or url <= 0:
+            st.error("Enter a 99th-percentile URL greater than zero.")
+            return
+        if concentration is None:
+            st.error("Enter the measured troponin concentration.")
+            return
+        values[TROPONIN] = concentration / url
+    if any(v is None or not np.isfinite(v) for v in values.values()):
+        st.error("Enter all five measured values to calculate a score.")
+        return
+    ratio = values[TROPONIN]
+    if unit is None:
+        summary = f"Entered troponin ratio: **{ratio:.6g} × URL**"
+    else:
+        summary = (f"{assay}: {concentration:.6g} {full_unit} ÷ {url:.6g} {full_unit} "
+                   f"= **{ratio:.6g} × URL**")
+    st.session_state["troponin_summary"] = summary
+    st.session_state["last_measurements"] = values
 
 
 def show_explanation(frame, model_name, raw_probability):
@@ -116,24 +189,9 @@ def main():
                            "directly with the threshold selected in the training cohort.")
 
     st.subheader("Patient measurements")
-    st.write("Enter all five measured values. " + RATIO_HELP)
-    with st.form("measurements"):
-        cols = st.columns(2)
-        values = {}
-        for i, name in enumerate(FEATURES):
-            label, step, low, high = FIELDS[name]
-            values[name] = cols[i % 2].number_input(
-                label, value=None, min_value=0.0, step=step, format="%.6f",
-                help=f"Observed training range (5th–95th percentile) {low:.3g}–{high:.3g}.",
-            )
-        submitted = st.form_submit_button("Calculate MACE probability", type="primary")
-    if submitted:
-        if any(v is None for v in values.values()):
-            st.session_state.pop("last_measurements", None)
-            st.error("Enter all five measured values to calculate a score.")
-        else:
-            st.session_state["last_measurements"] = values
-    if "last_measurements" in st.session_state:
+    patient_inputs()
+    if "last_measurements" in st.session_state and "troponin_summary" in st.session_state:
+        st.markdown(st.session_state["troponin_summary"])
         try:
             show_result(pd.DataFrame([st.session_state["last_measurements"]], columns=FEATURES), model_name)
         except ValueError as exc:
