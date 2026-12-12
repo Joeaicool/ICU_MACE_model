@@ -5,7 +5,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from prediction import FEATURES, META, THRESHOLD, load_model, score, standardize
+from prediction import FEATURES, META, MODEL_META, load_model, score, standardize
 
 # Observed 5th and 95th percentiles in the locked development training split.
 FIELDS = {
@@ -22,24 +22,37 @@ RATIO_HELP = (
 )
 
 
-def show_explanation(frame, raw_probability):
-    import shap
-
+def show_explanation(frame, model_name, raw_probability):
     standardized = standardize(frame)
-    explanation = shap.TreeExplainer(load_model())(standardized)
-    contributions = explanation.values[0, :, 1]
-    base = float(explanation.base_values[0, 1])
-    if not np.isclose(base + contributions.sum(), raw_probability):
-        raise ValueError("The feature contributions did not reproduce the forest score.")
+    model = load_model(model_name)
+    if model_name == "LR":
+        center = np.asarray(MODEL_META["LR"]["shap_background_mean"])
+        coefficients = model.coef_[0]
+        contributions = (standardized[0] - center) * coefficients
+        base = float(model.intercept_[0] + center @ coefficients)
+        target = float(model.decision_function(standardized)[0])
+        axis_title = "Model output (log-odds)"
+        explanation_note = "Each contribution measures a change in log-odds relative to the training mean."
+    else:
+        import shap
+
+        explanation = shap.TreeExplainer(model)(standardized)
+        contributions = explanation.values[0, :, 1]
+        base = float(explanation.base_values[0, 1])
+        target = raw_probability
+        axis_title = "Uncalibrated forest probability"
+        explanation_note = "Contributions describe the model’s behavior before the sigmoid calibration step."
+    if not np.isclose(base + contributions.sum(), target):
+        raise ValueError("The feature contributions did not reproduce the model output.")
 
     chart = go.Figure(go.Waterfall(
         orientation="h",
-        y=["Forest baseline", *FEATURES, "Forest score"],
+        y=["Baseline", *FEATURES, "Model output"],
         x=[base, *contributions, 0],
         measure=["absolute", *(["relative"] * len(FEATURES)), "total"],
         hovertemplate="%{y} · %{x:.4f}<extra></extra>",
     ))
-    chart.update_layout(xaxis_title="Uncalibrated forest probability", showlegend=False,
+    chart.update_layout(xaxis_title=axis_title, showlegend=False,
                         height=350, margin=dict(l=5, r=10, t=10, b=10))
     chart.update_yaxes(autorange="reversed")
     st.plotly_chart(chart, width="stretch")
@@ -48,28 +61,28 @@ def show_explanation(frame, raw_probability):
         "SHAP contribution": contributions,
     }).sort_values("SHAP contribution", key=lambda s: s.abs(), ascending=False)
     st.dataframe(ranking, hide_index=True)
-    st.caption(f"Forest baseline {base:.4f} · Forest score before calibration {raw_probability:.4f}. "
-               "Contributions describe the model’s behavior before the sigmoid calibration step.")
+    st.caption(f"Baseline {base:.4f} · Model output {target:.4f}. {explanation_note}")
 
 
-def show_result(frame):
-    raw, probability, label = score(frame)
+def show_result(frame, model_name):
+    raw, probability, label = score(frame, model_name)
+    threshold = MODEL_META[model_name]["threshold"]
     p = float(probability[0])
     outside = [name for name in FEATURES if not FIELDS[name][2] <= frame.at[0, name] <= FIELDS[name][3]]
     if outside:
         st.warning("Check the units for " + ", ".join(outside) + ". "
                    "These values fall outside the central 90% of observed training measurements.")
 
-    st.subheader("Prediction")
+    st.subheader(f"{model_name} prediction")
     left, right = st.columns(2)
-    left.metric("Calibrated MACE probability", f"{p:.4%}")
+    left.metric("MACE probability" if model_name == "LR" else "Calibrated MACE probability", f"{p:.4%}")
     right.metric("Model classification", "Positive" if label[0] else "Negative")
-    st.caption(f"The training study classified scores at or above {THRESHOLD:.4%} as positive. "
+    st.caption(f"The training study classified scores at or above {threshold:.4%} as positive. "
                "Clinical use of this threshold requires separate validation.")
     gauge = go.Figure(go.Indicator(
         mode="gauge+number", value=p * 100, number={"suffix": "%", "valueformat": ".2f"},
         gauge={"axis": {"range": [0, 100]}, "bar": {"color": "#236489"},
-               "threshold": {"line": {"color": "#ae4729", "width": 4}, "value": THRESHOLD * 100}},
+               "threshold": {"line": {"color": "#ae4729", "width": 4}, "value": threshold * 100}},
     ))
     gauge.update_layout(height=210, margin=dict(l=35, r=35, t=15, b=15))
     st.plotly_chart(gauge, width="stretch")
@@ -82,7 +95,7 @@ def show_result(frame):
 
     st.subheader("How the five measurements contributed")
     try:
-        show_explanation(frame, raw[0])
+        show_explanation(frame, model_name, raw[0])
     except (ImportError, ValueError, RuntimeError) as exc:
         st.warning(f"Feature explanations are unavailable. {exc}")
 
@@ -93,9 +106,14 @@ def main():
     st.write("Estimate the probability of a major adverse cardiovascular event (MACE) "
              "in ICU patients with sepsis. For research use.")
     st.sidebar.header("Model")
-    st.sidebar.write("Random forest with particle swarm optimization (RF_PSO)")
-    st.sidebar.caption("Selected by nested cross-validation in the training cohort. "
-                       "The fitted classifier, sigmoid calibration and decision threshold are locked.")
+    options = {"RF_PSO": "Random forest (RF_PSO)", "LR": "Logistic regression (LR)"}
+    model_name = st.sidebar.radio("Prediction model", options.keys(), format_func=options.get)
+    if model_name == "RF_PSO":
+        st.sidebar.caption("Particle swarm optimization. Selected by nested cross-validation in the "
+                           "training cohort. The forest score uses the training-fitted sigmoid calibration.")
+    else:
+        st.sidebar.caption("Ridge logistic regression. The study uses the fitted model probability "
+                           "directly with the threshold selected in the training cohort.")
 
     st.subheader("Patient measurements")
     st.write("Enter all five measured values. " + RATIO_HELP)
@@ -111,12 +129,15 @@ def main():
         submitted = st.form_submit_button("Calculate MACE probability", type="primary")
     if submitted:
         if any(v is None for v in values.values()):
+            st.session_state.pop("last_measurements", None)
             st.error("Enter all five measured values to calculate a score.")
         else:
-            try:
-                show_result(pd.DataFrame([values], columns=FEATURES))
-            except ValueError as exc:
-                st.error(str(exc))
+            st.session_state["last_measurements"] = values
+    if "last_measurements" in st.session_state:
+        try:
+            show_result(pd.DataFrame([st.session_state["last_measurements"]], columns=FEATURES), model_name)
+        except ValueError as exc:
+            st.error(str(exc))
     st.divider()
     st.caption("Yifan Sun, M.D., Ph.D. · Guigang City People's Hospital, Guangxi, China")
     _, center, _ = st.columns([2, 1, 2])

@@ -1,4 +1,4 @@
-"""Complete-case inference for the locked ICU sepsis MACE random forest."""
+"""Complete-case inference for the locked ICU sepsis MACE models."""
 
 from functools import lru_cache
 from hashlib import sha256
@@ -13,19 +13,22 @@ from scipy.special import expit, logit
 ROOT = Path(__file__).resolve().parent
 META = json.loads((ROOT / "model_metadata.json").read_text(encoding="utf-8"))
 FEATURES = META["features"]
-THRESHOLD = META["threshold"]
+MODEL_META = META["models"]
+THRESHOLD = MODEL_META["RF_PSO"]["threshold"]
 
 
-@lru_cache(maxsize=1)
-def load_model():
-    path = ROOT / "RF_PSO_best.pkl"
-    if sha256(path.read_bytes()).hexdigest() != META["model_sha256"]:
+@lru_cache(maxsize=2)
+def load_model(model_name="RF_PSO"):
+    spec = MODEL_META[model_name]
+    path = ROOT / spec["file"]
+    if sha256(path.read_bytes()).hexdigest() != spec["model_sha256"]:
         raise ValueError("The model file failed its integrity check.")
     model = joblib.load(path)
     if list(model.classes_) != [0, 1] or model.n_features_in_ != len(FEATURES):
         raise ValueError("The classifier and input specification do not match.")
     # Fixed tree accumulation order makes repeated predictions deterministic.
-    model.n_jobs = 1
+    if model_name == "RF_PSO":
+        model.n_jobs = 1
     return model
 
 
@@ -40,9 +43,15 @@ def standardize(frame: pd.DataFrame) -> np.ndarray:
     return (values - np.array(META["mean"])) / np.array(META["scale"])
 
 
-def score(frame: pd.DataFrame):
-    raw = load_model().predict_proba(standardize(frame))[:, 1]
-    cal = META["calibration"]
-    clipped = np.clip(raw, META["eps"], 1 - META["eps"])
-    probability = expit(cal["intercept"] + cal["slope"] * logit(clipped))
-    return raw, probability, (probability >= THRESHOLD).astype(int)
+def score(frame: pd.DataFrame, model_name="RF_PSO"):
+    spec = MODEL_META[model_name]
+    raw = np.clip(load_model(model_name).predict_proba(standardize(frame))[:, 1], 0, 1)
+    cal = spec["calibration"]
+    if cal["method"] == "identity":
+        probability = raw.copy()
+    elif cal["method"] == "sigmoid":
+        clipped = np.clip(raw, META["eps"], 1 - META["eps"])
+        probability = expit(cal["intercept"] + cal["slope"] * logit(clipped))
+    else:
+        raise ValueError(f"Unknown calibration method for {model_name}.")
+    return raw, probability, (probability >= spec["threshold"]).astype(int)
