@@ -1,0 +1,39 @@
+{
+  "model_name": "RF_PSO",
+  "features": [
+    "Temperature",
+    "AST",
+    "hs-cTn_URL_ratio",
+    "ALP",
+    "Uric Acid"
+  ],
+  "mean": [
+    37.20807291666667,
+    101.40882352941176,
+    14.07311986863711,
+    133.61323529411766,
+    408.75770925110135
+  ],
+  "scale": [
+    1.1323429043432438,
+    384.0250381448394,
+    78.89272150328871,
+    108.39019437472975,
+    195.99601056065467
+  ],
+  "calibration": {
+    "method": "sigmoid",
+    "intercept": -1.0219567493646438,
+    "slope": 1.0635515361351324
+  },
+  "threshold": 0.19278682955008603,
+  "eps": 1e-06,
+  "troponin": {
+    "feature": "hs-cTn_URL_ratio",
+    "development_raw": "hs-TnT",
+    "external_raw": "肌钙蛋白",
+    "T_URL": 14.0,
+    "I_URL": 0.026
+  },
+  "model_sha256": "1f2f8a891827942b6eb9dca91ae0ebffae5472246da80ffa65f8dd9bb5349cf6"
+}
